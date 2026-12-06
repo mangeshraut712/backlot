@@ -1304,7 +1304,8 @@ async def jira_search(request: Request):
     if not jql.strip():
         raise errors_atlassian.unbounded_jql()
     try:
-        order_by = _JqlParser(jql).parse()
+        parser = _JqlParser(jql)
+        order_by = parser.parse()
     except _JqlTooDeep:
         # A `jql` nested past the depth real's parser answers with a 500 (see `_JqlParser`).
         raise errors_atlassian.jql_stack_overflow()
@@ -1322,6 +1323,12 @@ async def jira_search(request: Request):
         # Real answers this after the page token, the range and the JQL, and before it looks up
         # the project (measured 2026-10-11).
         raise errors_atlassian.reconcile_issues_null()
+    boolean_rows = _jira_boolean_rows(conn, parser, request, ids, order_by)
+    if boolean_rows is not None:
+        rows = boolean_rows[offset : offset + limit]
+        return _jira_search_page(
+            conn, request, rows, offset, len(boolean_rows), jql, search_fields, search_expand
+        )
     projects = _project_from_jql(conn, jql, request)
     if projects is not None and not projects:
         # the project clauses keep no project: strict 0 matches, not the unfiltered corpus.
@@ -1378,6 +1385,10 @@ async def jira_search(request: Request):
         rows = store.list_documents(
             conn, "jira", container, ids, limit=limit, offset=offset, jira_order=order_by
         )
+    return _jira_search_page(conn, request, rows, offset, total, jql, search_fields, search_expand)
+
+
+def _jira_search_page(conn, request, rows, offset, total, jql, search_fields, search_expand):
     issues = [
         _jira_issue(conn, request, r, fields_only=True, fields_request=search_fields) for r in rows
     ]
@@ -2189,6 +2200,7 @@ class _JqlParser:
         self.tokens: list[tuple[str, int, bool]] = []
         self.offset = 0
         self.pos = 0
+        self.expression: list[str | tuple[int, int]] = []
 
     def _position(self, offset: int) -> tuple[int, int]:
         """The line and character of `offset`, the character counted in UTF-16 code units as real
@@ -2310,11 +2322,14 @@ class _JqlParser:
         while True:
             while self._is_word(tok := self._peek(), "not", "!", "("):
                 self._next()
+                self.expression.append("(" if tok[0] == "(" else "not")
                 if tok[0] == "(":
                     open_ += 1
                     if open_ > _JQL_MAX_PARENS:
                         raise _JqlTooDeep
+            start = self.pos
             self._parse_predicate()
+            self.expression.append((start, self.pos))
             while not self._is_word(self._peek(), "and", "&&", "&", "or", "||", "|"):
                 if not open_:
                     return
@@ -2324,7 +2339,9 @@ class _JqlParser:
                 if closer[0] != ")":
                     raise self._or_and(closer)
                 open_ -= 1
-            self._next()
+                self.expression.append(")")
+            operator = self._next()[0].lower()
+            self.expression.append("and" if operator in ("and", "&&", "&") else "or")
 
     def _reserved_word(self, tok: tuple[str, int, bool]) -> None:
         """A reserved word where a field or a value goes, or at a token `_or_and` or
@@ -2585,6 +2602,98 @@ def _jql_field(*names: str) -> str:
     makes the match case-blind, as `"PROJECT"` is read too."""
     group = "|".join(names)
     return rf"""(?:\b(?:{group})|"(?:{group})"|'(?:{group})')"""
+
+
+_JQL_PRECEDENCE = {"(": 0, "or": 1, "and": 2, "not": 3}
+_JQL_TEXT_COLUMNS = {"text": None, "summary": "title", "description": "content"}
+
+
+def _jql_postfix(expression):
+    """Yield the parsed predicates and operators in evaluation order without recursion."""
+    operators = []
+    for item in expression:
+        if isinstance(item, tuple):
+            yield item
+        elif item in ("(", "not"):
+            operators.append(item)
+        elif item == ")":
+            while (operator := operators.pop()) != "(":
+                yield operator
+        else:
+            while operators and _JQL_PRECEDENCE[operators[-1]] >= _JQL_PRECEDENCE[item]:
+                yield operators.pop()
+            operators.append(item)
+    yield from reversed(operators)
+
+
+def _jira_boolean_rows(conn, parser, request, ids, order_by):
+    """Evaluate measured Boolean searches over the issues visible to this caller.
+
+    On Jira Cloud on 2026-11-30, project and text predicates on either side of OR contributed
+    their own matches. NOT project and NOT summary (also summary !~) kept the complement,
+    but NOT text and text !~ kept no issues. Predicates outside project and text searches keep
+    their existing handling.
+    """
+    leaves = {}
+    uses_boolean = (
+        "or" in parser.expression
+        or "not" in parser.expression
+        or any(token == "!~" and not word for token, _, word in parser.tokens)
+    )
+    if not uses_boolean:
+        return None
+    for item in parser.expression:
+        if isinstance(item, str):
+            continue
+        start, end = item
+        tokens = parser.tokens[start:end]
+        field = _jql_text(tokens[0][0]).lower()
+        if field == "project":
+            first, last = tokens[0], tokens[-1]
+            clause = parser.jql[first[1] : last[1] + len(last[0])]
+            if not _jql_value_clauses(clause, ("project",), with_is=False):
+                return None
+            leaves[item] = (field, None, clause)
+        elif (
+            field in _JQL_TEXT_COLUMNS
+            and len(tokens) == 3
+            and tokens[1][0] in ("~", "!~")
+            and tokens[2][2]
+        ):
+            operator = tokens[1][0]
+            leaves[item] = (field, operator, _jql_text(tokens[2][0]).strip())
+        else:
+            return None
+
+    rows = store.list_documents(conn, "jira", visible_ids=ids, limit=-1, jira_order=order_by)
+    universe = {row["key"] for row in rows}
+    matches = {}
+    stack = []
+    for item in _jql_postfix(parser.expression):
+        if isinstance(item, tuple):
+            leaf = leaves[item]
+            if leaf not in matches:
+                field, operator, value = leaf
+                if field == "project":
+                    projects = _project_from_jql(conn, value, request)
+                    found = {row["key"] for row in rows if row["project"] in projects}
+                else:
+                    found = store.jira_text_keys(conn, value, ids, column=_JQL_TEXT_COLUMNS[field])
+                rejected = set() if field == "text" else universe - found
+                matches[leaf] = (rejected, found) if operator == "!~" else (found, rejected)
+            stack.append(matches[leaf])
+        elif item == "not":
+            found, rejected = stack.pop()
+            stack.append((rejected, found))
+        else:
+            right, right_rejected = stack.pop()
+            left, left_rejected = stack.pop()
+            if item == "and":
+                stack.append((left & right, left_rejected | right_rejected))
+            else:
+                stack.append((left | right, left_rejected & right_rejected))
+    found, _ = stack.pop()
+    return [row for row in rows if row["key"] in found]
 
 
 def _project_from_jql(conn, jql: str, request: Request | None = None) -> set[str] | None:

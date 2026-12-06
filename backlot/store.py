@@ -3847,6 +3847,30 @@ def _without(row: sqlite3.Row, *drop: str) -> sqlite3.Row:
     return {k: row[k] for k in row.keys() if k not in drop}
 
 
+def jira_text_keys(conn, query, visible_ids, *, column=None) -> set[str]:
+    """Visible Jira keys matching a text predicate, optionally limited to title or content."""
+    if column not in (None, "title", "content"):
+        raise ValueError(f"unknown Jira text column {column!r}")
+    match = _fts_match(query)
+    if not match:
+        return set()
+    src = merged_source(conn, "jira", alias="t")
+    acl, acl_params = _acl_clause("jira", "t", visible_ids)
+    if _has_fts(conn, "jira"):
+        fts = _fts_table("jira")
+        on = _fts_join("jira", "t")
+        if column is not None:
+            match = f"{column} : ({match})"
+        sql = f"SELECT t.key FROM {fts} JOIN {src} ON {on} WHERE {fts} MATCH ?{acl}"
+        params = [match, *acl_params]
+    else:
+        columns = (column,) if column else _fts_text_columns("jira")
+        contains = " OR ".join(f"instr(lower(t.{name}), lower(?)) > 0" for name in columns)
+        sql = f"SELECT t.key FROM {src} WHERE ({contains}){acl}"
+        params = [*[query] * len(columns), *acl_params]
+    return {row["key"] for row in conn.execute(sql, params)}
+
+
 def search_documents(
     conn,
     query,

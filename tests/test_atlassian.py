@@ -2536,6 +2536,28 @@ def test_jira_search_reads_a_project_clause_whose_field_is_quoted_or_in_capitals
         ('"project" = pay AND "summary" ~ ops', []),
         ("project = PAY", ["in pay"]),
         ("project = pay OR project = nosuch", ["in pay"]),
+        ("project = nosuch OR project = pay", ["in pay"]),
+        ("project = pay OR project = ops", ["in ops", "in pay"]),
+        ("project = pay OR text ~ ops", ["in ops", "in pay"]),
+        ("text ~ ops OR project = pay", ["in ops", "in pay"]),
+        ("project = nosuch OR text ~ ops", ["in ops"]),
+        ("project = nosuch OR summary ~ ops", ["in ops"]),
+        ("project = pay AND (text ~ pay OR text ~ ops)", ["in pay"]),
+        ("project = pay AND (text ~ ops OR text ~ pay)", ["in pay"]),
+        ("project = pay AND (summary ~ pay OR summary ~ ops)", ["in pay"]),
+        ("project in (pay, ops) AND (summary ~ pay OR summary ~ ops)", ["in ops", "in pay"]),
+        ("project = pay OR project = ops AND summary ~ misc", ["in pay"]),
+        ("(project = pay OR project = ops) AND summary ~ misc", []),
+        ("NOT project = pay", ["in misc", "in ops"]),
+        ("NOT project = nosuch", ["in misc", "in ops", "in pay"]),
+        ("project in (pay, ops) AND NOT summary ~ ops", ["in pay"]),
+        ("project in (pay, ops) AND summary !~ ops", ["in pay"]),
+        ("project = pay AND NOT text ~ ops", []),
+        ("project = pay AND text !~ ops", []),
+        ("NOT (project = pay OR project = ops)", ["in misc"]),
+        ("NOT NOT project = pay", ["in pay"]),
+        ("description ~ c OR project = nosuch", ["in misc", "in ops", "in pay"]),
+        ("summary ~ c OR project = nosuch", []),
         ("project in (pay)", ["in pay"]),
         ('project IN ("PAY", nosuch)', ["in pay"]),
         ("project in (nosuch)", []),
@@ -2586,6 +2608,36 @@ def test_jira_search_reads_a_project_clause_whose_field_is_quoted_or_in_capitals
             if token is None:
                 break
         assert sorted(pages) == [["in ops"], ["in pay"]] and token is None
+
+
+@pytest.mark.parametrize("as_admin", [True, False])
+def test_jira_boolean_search_pages_only_visible_matches(client, admin_h, tokens, as_admin):
+    headers = admin_h if as_admin else {"Authorization": "Bearer " + next(iter(tokens.values()))}
+    expected = [issue["key"] for issue in crawl_jira(client, headers)]
+    assert expected
+    params = {
+        "jql": "project = zznope OR NOT project = zznope ORDER BY created DESC",
+        "maxResults": 2,
+        "fields": "summary",
+    }
+    response = client.get("/atlassian/rest/api/3/search/jql", headers=headers, params=params)
+    keys = []
+    while True:
+        assert response.status_code == 200, response.text
+        page = response.json()
+        keys.extend(issue["key"] for issue in page["issues"])
+        assert len(keys) <= len(expected)
+        if page["isLast"]:
+            break
+        assert len(page["issues"]) == 2
+        response = client.get(
+            "/atlassian/rest/api/3/search/jql",
+            headers=headers,
+            params={**params, "nextPageToken": page["nextPageToken"]},
+        )
+    assert sorted(keys) == sorted(expected)
+    if not as_admin:
+        assert set(keys) < {issue["key"] for issue in crawl_jira(client, admin_h)}
 
 
 def _service(status, exception, message):
