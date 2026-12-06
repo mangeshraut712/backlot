@@ -2246,7 +2246,8 @@ async def object_get(request: Request, bucket: str, key: str):
     # Conditional headers. Real S3 (us-east-1, 2026-10-11 and 2026-10-12) answers the 304 and the
     # 412 after a key's sub-resources, which read no condition, and ahead of the part-number refusal
     # and the Range parse, GET and HEAD alike, but a bad checksum mode is refused ahead of both.
-    verdict = _precondition(request, etag.strip('"'), _http_date(last_modified))
+    modified_date = _http_date(last_modified)
+    verdict = _precondition(request, etag.strip('"'), modified_date)
     if verdict is not None:
         if _checksum_mode(request) is None:
             return _head(400) if head else _error("InvalidRequest", _BAD_CHECKSUM_MODE)
@@ -2293,6 +2294,16 @@ async def object_get(request: Request, bucket: str, key: str):
     headers["Content-Type"] = ctype
 
     rng = request.headers.get("range")
+    # S3 GET /bucket/key reads a Range beside the matching ETag (weak too) or exact
+    # Last-Modified date, and sends the whole object on a mismatch; HEAD carries that
+    # answer's length (measured in us-east-1 on 2026-11-28). An ISO date does not match.
+    if_range = request.headers.get("if-range")
+    if rng and if_range is not None:
+        same_etag = if_range in (etag, f"W/{etag}")
+        range_date = _http_date(if_range)
+        same_date = range_date is not None and range_date == modified_date
+        if not same_etag and not same_date:
+            rng = None
     status, start, end = 200, 0, total - 1
     if rng:
         parsed = _parse_range(rng, total)

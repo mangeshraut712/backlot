@@ -3130,6 +3130,42 @@ _FIRST_TEN = f"bytes 0-9/{len(OBJECT_TEXT)}"
 # 2026-09-30; the row with `annotation=v` is `_key_selected`'s): the query, the headers sent, the
 # status, the range the answer names (None: none) and whether it carries the object's checksum.
 _OBJECT_ANSWER_ROWS = [
+    ("", {"Range": "bytes=0-3", "If-Range": "{etag}"}, 206, f"bytes 0-3/{len(OBJECT_TEXT)}", False),
+    ("", {"Range": "bytes=0-3", "If-Range": '"deadbeef"'}, 200, None, False),
+    (
+        "",
+        {"Range": "bytes=0-3", "If-Range": "W/{etag}"},
+        206,
+        f"bytes 0-3/{len(OBJECT_TEXT)}",
+        False,
+        ("GET",),
+    ),
+    (
+        "",
+        {"Range": "bytes=0-3", "If-Range": "{last_modified}"},
+        206,
+        f"bytes 0-3/{len(OBJECT_TEXT)}",
+        False,
+        ("GET",),
+    ),
+    (
+        "",
+        {"Range": "bytes=0-3", "If-Range": "{before:%a, %d %b %Y %H:%M:%S GMT}"},
+        200,
+        None,
+        False,
+        ("GET",),
+    ),
+    (
+        "",
+        {"Range": "bytes=0-3", "If-Range": "{after:%a, %d %b %Y %H:%M:%S GMT}"},
+        200,
+        None,
+        False,
+        ("GET",),
+    ),
+    ("", {"Range": "bytes=0-3", "If-Range": "{iso}"}, 200, None, False, ("GET",)),
+    ("", {"If-Range": '"deadbeef"'}, 200, None, False, ("GET",)),
     ("", {}, 200, None, False),
     ("versionId=null", {}, 200, None, False),
     ("partNumber=1", {}, 206, _FULL_RANGE, False),
@@ -3198,20 +3234,34 @@ def test_an_objects_own_answer_is_what_real_sends_for_its_object(live_server):
     from backlot.routers import s3 as s3_router
 
     base_url, settings = live_server
-    etag = _signed(base_url, OBJECT_PATH, settings.admin_token).headers["etag"]
+    plain = _signed(base_url, OBJECT_PATH, settings.admin_token)
+    etag, last_modified = plain.headers["etag"], plain.headers["last-modified"]
+    modified = datetime.strptime(last_modified, "%a, %d %b %Y %H:%M:%S GMT").replace(
+        tzinfo=timezone.utc
+    )
+    values = {
+        "etag": etag,
+        "last_modified": last_modified,
+        "before": modified - timedelta(hours=1),
+        "after": modified + timedelta(days=1),
+        "iso": modified.isoformat(),
+    }
     answers, expected = {}, {}
-    for query, headers, status, content_range, checksum in _OBJECT_ANSWER_ROWS:
+    for entry in _OBJECT_ANSWER_ROWS:
+        query, headers, status, content_range, checksum, *methods = entry
+        headers = {name: value.format(**values) for name, value in headers.items()}
         path = f"{OBJECT_PATH}?{query}" if query else OBJECT_PATH
         first, last = 0, len(OBJECT_TEXT) - 1
         if content_range is not None:
             first, last = map(int, content_range.split()[1].split("/")[0].split("-"))
         crc = s3_router._crc64nvme(OBJECT_TEXT) if checksum else None
-        for method in ("GET", "HEAD"):
+        for method in methods[0] if methods else ("GET", "HEAD"):
             r = _signed(base_url, path, settings.admin_token, method=method, extra_headers=headers)
             row = (method, query, *(f"{k}={v}" for k, v in headers.items()))
             answers[row] = (
                 r.status_code,
                 r.headers.get("content-range"),
+                r.headers.get("accept-ranges"),
                 r.headers["content-length"],
                 r.content,
                 r.headers["etag"],
@@ -3222,6 +3272,7 @@ def test_an_objects_own_answer_is_what_real_sends_for_its_object(live_server):
             expected[row] = (
                 status,
                 content_range,
+                "bytes",
                 str(last - first + 1),
                 OBJECT_TEXT[first : last + 1] if method == "GET" else b"",
                 etag,
@@ -3229,7 +3280,7 @@ def test_an_objects_own_answer_is_what_real_sends_for_its_object(live_server):
                 crc,
                 "FULL_OBJECT" if checksum else None,
             )
-    assert len(answers) == 2 * len(_OBJECT_ANSWER_ROWS)
+    assert len(answers) == sum(len(row[5]) if len(row) > 5 else 2 for row in _OBJECT_ANSWER_ROWS)
     assert answers == expected
 
 
